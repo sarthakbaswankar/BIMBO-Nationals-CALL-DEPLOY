@@ -1,5 +1,8 @@
-"""Metro cash application: match, classify, build Upload / Receipt / control sheets."""
-import re
+"""Walmart cash application: combine, match, group deductions by region and code, upload, receipt, outputs.
+
+Rule IDs (W-xx) refer to the Walmart_Rules sheet of the rules workbook.
+"""
+from collections import OrderedDict
 from datetime import date, datetime
 from pathlib import Path
 
@@ -7,293 +10,313 @@ import pandas as pd
 
 from common.controls import Controls
 from common import timing
-from common.excel_writer import CONTROL_SHEET_WIDTHS
-from common.excel_writer import write_workbook
-from common.keys import clean, metro_key, oracle_invoice_text, significant
-from common.open_items import load_open_items
+from common.excel_writer import CONTROL_SHEET_WIDTHS, write_workbook
+from common.keys import clean, oracle_invoice_text, r12, significant
+from common.open_items import OpenItems, load_open_items
 from common.references import RefRegistry
 from common.upload import receipt_frame, upload_frame
-from config import load_params, rules_label
-from metro.parser import parse_metro
-from metro.summary import build_metro_summary
+from config import REGION_LETTERS, load_params, rules_label
 from oracle_closed_invoices import api_checker, closed_status, note_for
+from walmart.parser import parse_walmart
+from walmart.summary import build_walmart_summary
+
+REGIONS = ["Atlantic", "Western", "Ontario", "Quebec"]
+STATUS_ORDER = {"Matched": 0, "WO": 1, "Review": 2, "NF": 3, "DUP": 4, "Deduction": 5, "Trade": 6}
+# Walmart deduction codes explained in the walkthrough (transcript 52:00); others are shown as-is
+CODE_MEANING = {11: "Pricing", 21: "Shortage", 25: "POD (proof of delivery)"}
 
 
-TEST_FILE_RE = re.compile(r"^METRO_(?P<region>ON|ONTARIO|QUEBEC|QC)\s+(?P<mm>\d{2})-(?P<dd>\d{2})-\d{4}\s+"
-                          r"\$(?P<amount>[\d,]+(?:\.\d+)?)\s+CA[56]$", re.I)
+def pattern_region(invoice):
+    """W-07 team rule: 12 digits starting 1 = Atlantic, 2 = Western, 3 = Quebec; 11 digits (or other) = Ontario."""
+    sig = significant(invoice) if invoice.isdigit() else invoice
+    if invoice.isdigit() and len(sig) == 12:
+        return {"1": "Atlantic", "2": "Western", "3": "Quebec"}.get(sig[0], "Ontario")
+    return "Ontario"
 
 
-def output_stem(remit_path):
-    """Short output name: 'METRO_ON 01-02-2026 $790943.72 CA6.csv' -> 'ON 01-02 $790943.72'.
-    Other file names (e.g. Metro's own CAN_RMT_... files) keep their name."""
-    stem = Path(remit_path).stem
-    m = TEST_FILE_RE.match(stem)
-    if not m:
-        return stem
-    region = "ON" if m["region"].upper() in ("ON", "ONTARIO") else "QC"
-    return f"{region} {m['mm']}-{m['dd']} ${m['amount']}"
+def load_all_open_items(paths):
+    """One or more open item reports (the team downloads one per region) -> one set of open items."""
+    rows, shiptos, names = [], {}, []
+    for p in paths:
+        oi = load_open_items(p, r12)
+        names.append(Path(p).name)
+        for r in oi.rows:
+            rows.append({**r, "id": len(rows)})
+        for store, s in oi.store_shiptos.items():
+            shiptos.setdefault(store, set()).update(s)
+    return OpenItems(rows, r12, shiptos), names
 
 
-def _within(amount, tol, inclusive):
-    return abs(amount) <= tol + 1e-9 if inclusive else abs(amount) < tol - 1e-9
-
-
-ENDS_WITH_D = re.compile(r"^\d+\s*D$", re.I)
-
-
-def deduction_rule(inv, min_digits):
-    """Rule that makes a reference not found in Oracle a deduction, or '' for an invoice number.
-      M-05   digits only, fewer than min_digits after removing leading zeros   0408274209, 60122271
-      M-05a  digits followed by D                                             325682028691 D
-      M-05b  letters and fewer than min_digits digits                         CM0117, MCM2604190
-    The team books all three under their own reference at net, like the numeric deductions (cross validation
-    QC 02-05, 02-12, 02-13, 02-26)."""
-    if inv.isdigit():
-        return f"M-05 Fewer than {min_digits} digits and not in Oracle" if len(significant(inv)) < min_digits else ""
-    if ENDS_WITH_D.match(inv):
-        return "M-05a Number ending with D = deduction"
-    if re.search(r"[A-Za-z]", inv) and len(re.sub(r"\D", "", inv)) < min_digits:
-        return f"M-05b Reference with letters and fewer than {min_digits} digits = deduction"
-    return ""
-
-
-def load_closed_trx(path):
-    """Optional export of closed / all transactions -> set of normalised keys."""
-    if not path:
-        return None
-    path = Path(path)
-    df = pd.read_csv(path, dtype=object) if path.suffix.lower() == ".csv" else pd.read_excel(path, dtype=object)
-    col = "Trx Number" if "Trx Number" in df.columns else df.columns[0]
-    return {metro_key(v) for v in df[col].dropna()}
-
-
-def process_control(rem, summary, lines, oi_all, oi_group, P, region, receipt_date, closed_keys, meta, api=None):
-    pm, pc = P["METRO"], P["COMMON"]
-    eps, tol, incl = pc["AMOUNT_EPSILON"], pm["WO_TOLERANCE"], pm["WO_INCLUSIVE"]
-    control = summary["control"]
-    ctl7 = control[-pm["CONTROL_DIGITS"]:]
-    bill_to = pm["BILLTO_" + region.upper()]
-    registry = RefRegistry(oi_all.refs, pc["SUFFIX_STYLE"], receipt_date)
-    used = set()
-    out = []
-    # closed-invoice API: one parallel check for every invoice-shaped number that is not open (M-09 / M-10)
-    api_numbers = [clean(i) for i in lines["Invoice"] if not oi_group.by_key.get(metro_key(clean(i)))
-                   and not deduction_rule(clean(i), pm["INVOICE_MIN_DIGITS"])]
-    api_info = closed_status(api, api_numbers, receipt_date, own_billtos=pm["GROUP_BILLTOS"],
-                             paid={clean(r["Invoice"]): r["Gross"] for r in lines.to_dict("records")})
-
-    for ln in lines.to_dict("records"):
-        inv = clean(ln["Invoice"])
-        key = metro_key(inv)
-        rec = {**ln, "Match Key": key, "Oracle Trx": None, "Oracle Date": None, "Oracle Amount": None,
-               "Oracle Bill-to": None, "Oracle Party": None, "Variance": None, "Status": "", "Category": "",
-               "Reference": "", "Upload Amount": None, "WO Amount": None, "Receipt Amount": None,
-               "Rule": "", "Note": ""}
-        cands = [r for r in oi_group.by_key.get(key, []) if r["id"] not in used]
-        if cands:
-            doc = next((r for r in cands if abs(r["due"] - ln["Gross"]) < eps), cands[0])
-            used.add(doc["id"])
-            var = round(ln["Gross"] - doc["due"], 2)
-            rec.update({"Oracle Trx": oracle_invoice_text(doc["trx"]), "Oracle Date": doc["date"],
-                        "Oracle Amount": doc["due"], "Oracle Bill-to": doc["bill_to"], "Oracle Party": doc["party"],
-                        "Variance": var, "Category": "Invoice"})
-            if abs(var) < eps:
-                rec.update(Status="Matched", Rule="M-03 Key match, gross = Oracle open amount",
-                           **{"Receipt Amount": doc["due"]})
-            elif _within(var, tol, incl):
-                rec.update(Status="WO", Rule=f"M-08 Matched with variance within +/-{tol:g}",
-                           **{"Receipt Amount": doc["due"], "WO Amount": var})
-            else:
-                rec.update(Status="Review", Rule="M-03 Matched with variance above tolerance",
-                           Note="Partial payment applied at the paid gross amount; investigate the variance",
-                           **{"Receipt Amount": ln["Gross"]})
-            out.append(rec)
-            continue
-
-        # ---- not found (N/A) ------------------------------------------------
-        if oi_group.by_key.get(key):
-            rec["Note"] = "Invoice already applied earlier in this remittance (duplicate). "
-        else:
-            other = oi_all.by_key.get(key)
-            if other:
-                rec["Note"] = (f"Number exists on another customer ({other[0]['party']} {other[0]['bill_to']}); "
-                               "not matched. ")
-        sig = significant(inv) if inv.isdigit() else inv
-        ded_rule = deduction_rule(inv, pm["INVOICE_MIN_DIGITS"])
-        if ded_rule:
-            # deductions always use the net amount; their discount stays out of DISC (see the upload below)
-            rec["Category"] = "Deduction"
-            if _within(ln["Net"], tol, incl):
-                rec.update(Status="WO", Rule=f"M-07 Deduction within +/-{tol:g} -> write-off",
-                           **{"WO Amount": ln["Net"]})
-            else:
-                ref, suffixed = registry.make(sig if inv.isdigit() else re.sub(r"\s+", " ", inv).upper())
-                rec.update(Status="Deduction", Reference=ref, Rule=ded_rule,
-                           **{"Upload Amount": round(-ln["Net"], 2)})
-                if suffixed:
-                    rec["Note"] += "Deduction number already exists in Oracle; suffix added. "
-            out.append(rec)
-            continue
-
-        # invoice-shaped -> SB or NF (never written off)
-        basis = ln["Gross"] if pm["DISC_BASIS"].upper() == "TOTAL" else ln["Net"]
-        rec["Category"] = "Invoice not open"
-        sb_base, nf_base = pm["SB_PREFIX"] + sig, pm["NF_PREFIX"] + sig
-        info = api_info.get(inv, {})
-        rec["Note"] += note_for(info)
-        if closed_keys is not None and key in closed_keys:
-            ref, _ = registry.make(sb_base)
-            rec.update(Status="SB", Rule="M-10 Exists in Oracle (closed-transactions export)")
-        elif info.get("status") == "closed":
-            ref, _ = registry.make(sb_base)
-            rec.update(Status="SB", Rule="M-10 Closed in Oracle (closed-invoice API) -> SB INV")
-        elif registry.exists(sb_base):
-            ref, _ = registry.make(sb_base)
-            rec.update(Status="SB", Rule="M-10 SB INV already exists in Oracle -> suffix")
-        elif closed_keys is not None or info.get("status") in ("not found", "later"):
-            ref, _ = registry.make(nf_base)
-            rec.update(Status="NF", Rule="M-09 Not in Oracle at the payment date (checked: "
-                                         + ("closed-transactions export)" if closed_keys is not None else "API)"))
-        else:
-            ref, _ = registry.make(nf_base)
-            rec.update(Status="NF", Rule="M-09 Not open in Oracle; provisional NF")
-            if not info:
-                rec["Note"] += "Provisional NF: confirm in Oracle; change to SB INV- if the invoice exists (closed). "
-        rec.update(Reference=ref, **{"Upload Amount": round(-basis, 2)})
-        if not inv.isdigit():
-            rec["Note"] += "Non-numeric invoice reference. "
-        out.append(rec)
-
-    fmt = pd.DataFrame(out)
-
-    # ---- upload --------------------------------------------------------------
-    up_lines = []
-    for r in out:
-        if r["Upload Amount"] is not None and r["Status"] in ("Deduction", "NF", "SB"):
-            up_lines.append({"ref": r["Reference"], "amount": r["Upload Amount"], "category": r["Status"],
-                             "source": r["Invoice"]})
-    if pm["DISC_BASIS"].upper() == "TOTAL":
-        # deductions are uploaded at net, so their discount is not part of DISC (325682028691 D: team DISC
-        # 1,491.64 = remittance discount 1,491.71 - 0.07 of the deduction line)
-        ded_disc = sum(r["Discount"] for r in out if r["Category"] == "Deduction")
-        disc = round(lines["Discount"].sum() - ded_disc, 2)
-        disc_note = "Total remittance discount without deduction lines (DISC_BASIS=TOTAL)"
-    else:
-        disc = round(sum(r["Discount"] for r in out if r["Category"] == "Invoice"), 2)
-        disc_note = "Discount on matched invoices (DISC_BASIS=MATCHED)"
-    disc_ref = None
-    if abs(disc) >= eps:
-        disc_ref, _ = registry.make(pm["DISC_PREFIX"] + ctl7)
-        up_lines.append({"ref": disc_ref, "amount": disc, "category": "DISC", "source": disc_note})
-    nac_ref, _ = registry.make(pm["NAC_PREFIX"] + ctl7)
-    nac_amount = round(-sum(x["amount"] for x in up_lines), 2)
-    up_lines.append({"ref": nac_ref, "amount": nac_amount, "category": "NAC", "source": "Balancing credit/debit"})
-    for x in up_lines:
-        x.update(bill_to=bill_to, trx_date=receipt_date, region=region, group=nac_ref)
-    upload = upload_frame(up_lines, pc, pm["TERMS_DR"], pm["TERMS_CR"])
-
-    # ---- receipt -------------------------------------------------------------
-    refs = [{"value": r["Oracle Trx"], "amount": r["Receipt Amount"], "region": region,
-             "bill_to": r["Oracle Bill-to"], "category": r["Status"],
-             "note": "" if r["Oracle Bill-to"] == bill_to else "Document on another Metro-group bill-to"}
-            for r in out if r["Receipt Amount"] is not None]
-    refs.append({"value": nac_ref, "amount": nac_amount, "region": region, "bill_to": bill_to,
-                 "category": "NAC", "note": "Created by the transaction upload"})
-    yymmdd = receipt_date.strftime("%y%m%d")
-    header = {"number": nac_ref, "amount": summary["total"], "date": receipt_date, "method": pm["RECEIPT_METHOD"],
-              "account": bill_to, "batch": pm["BATCH_NAME_PATTERN"].format(region=region, yymmdd=yymmdd)}
-    receipt = receipt_frame(header, refs)
-
-    # ---- controls -------------------------------------------------------------
-    c = Controls()
-    eps2 = 0.01
-    c.amount("Remittance lines net = summary total", summary["total"], lines["Net"].sum(), eps2)
-    c.amount("Gross - discount = net", lines["Net"].sum(), lines["Gross"].sum() - lines["Discount"].sum(), eps2)
-    c.check("Every line has exactly one status", fmt["Status"].ne("").all() and len(fmt) == len(lines),
-            f"{len(fmt)} classified of {len(lines)}")
-    c.amount("Upload sums to 0", 0.0, upload["Transaction Line Amount"].sum(), eps2)
-    wo_total = round(fmt["WO Amount"].fillna(0).sum(), 2)
-    c.amount("Receipt references + write-offs = remittance total", summary["total"],
-             receipt["Reference Amount"].sum() + wo_total, eps2,
-             f"Receipt refs {receipt['Reference Amount'].sum():,.2f}; write-offs {wo_total:,.2f}")
-    c.check("No open item applied twice", len(used) == fmt["Oracle Trx"].notna().sum())
-    c.check("No duplicate upload reference", upload["Transaction Number"].is_unique)
-    wo = fmt[fmt["Status"] == "WO"]
-    c.check(f"Write-offs within +/-{tol:g}", all(_within(v, tol, incl) for v in wo["WO Amount"]),
-            f"{len(wo)} write-off line(s)")
-
-    review = fmt[(fmt["Status"] == "Review") | fmt["Note"].ne("")][
-        ["Row", "Store", "Invoice Date", "Invoice", "Gross", "Net", "Status", "Reference", "Rule", "Note"]]
-
-    summary_blocks = build_metro_summary({
-        "fmt": fmt, "lines": lines, "upload": upload, "receipt": receipt, "controls": c, "review": review,
-        "header": header, "meta": meta, "total": summary["total"], "region": region,
-        "region_code": rem.region_code or "-", "control": control, "file": rem.path.name,
-        "vendor": f"{summary['vendor']} {summary['name']}".strip(), "receipt_date": receipt_date,
-        "nac_ref": nac_ref, "nac_amount": nac_amount, "disc_basis": pm["DISC_BASIS"],
-    })
-
-    formatted_cols = ["Row", "Store", "Invoice Date", "Invoice", "Net", "Gross", "Discount", "Match Key",
-                      "Oracle Trx", "Oracle Date", "Oracle Amount", "Oracle Bill-to", "Oracle Party", "Variance",
-                      "Status", "Category", "Reference", "Upload Amount", "Receipt Amount", "WO Amount", "Rule",
-                      "Note"]
-    fmt = fmt[formatted_cols]
-    sheets = [
-        {"name": "Summary", "blocks": summary_blocks},
-        {"name": "Raw_Remittance", "df": lines},
-        {"name": "Formatted", "df": fmt, "status_col": "Status"},
-        {"name": "Upload", "df": upload, "status_col": "Category"},
-        {"name": "Receipt", "df": receipt},
-        {"name": "WriteOffs", "df": wo},
-        # write-offs (M-07 small deductions) are listed only on WriteOffs, not here as well
-        {"name": "Deductions", "df": fmt[(fmt["Category"] == "Deduction") & (fmt["Status"] != "WO")].sort_values("Net"),
-         "status_col": "Status"},
-        {"name": "NF_SB", "df": fmt[fmt["Status"].isin(["NF", "SB"])], "status_col": "Status"},
-        {"name": "Review", "df": review, "status_col": "Status"},
-        {"name": "Control_Checks", "widths": CONTROL_SHEET_WIDTHS,
-         "blocks": c.sheet_blocks(f"Control Checks: Metro {region}, control {control}",
-                                  f"Remittance {rem.path.name}  |  receipt date {receipt_date:%Y-%m-%d}")},
-    ]
-    # sheet order: Summary, Raw_Remittance, Formatted, Upload, Receipt, WriteOffs, then the other sheets
-    if rem.other is not None and len(rem.other):
-        sheets.insert(8, {"name": "Other_Records", "df": rem.other})
-    stats = {"control": control, "total": summary["total"], "nac": nac_amount, "nac_ref": nac_ref,
-             "disc": disc, "status_counts": fmt["Status"].value_counts().to_dict(), "controls": c,
-             "formatted": fmt, "upload": upload, "receipt": receipt}
-    return sheets, stats
-
-
-def run_metro(remit_path, oi_path, out_dir, rules_path=None, closed_trx=None, receipt_date=None, region=None):
+def run_walmart(remit_path, oi_paths, out_dir, rules_path=None, check=None, work_date=None):
     started = timing.start()  # file name shows the time of the whole run (+ FILENAME_EXTRA_SECONDS)
     P = load_params(rules_path)
-    pm = P["METRO"]
-    rem = parse_metro(remit_path)
-    if region is None:
-        if not rem.region_code or f"REGION_{rem.region_code}" not in pm:
-            raise ValueError("Region not found in the file name (CA5/CA6); pass --region Ontario|Quebec")
-        region = pm[f"REGION_{rem.region_code}"]
-    receipt_date = receipt_date or rem.file_date or date.today()
-    oi_all = load_open_items(oi_path, metro_key)
-    oi_group = oi_all.subset(pm["GROUP_BILLTOS"])
-    closed_keys = load_closed_trx(closed_trx)
-    api = api_checker(P)
-    meta = {"oi_file": Path(oi_path).name, "oi_rows": len(oi_all), "group_rows": len(oi_group),
-            "closed": (Path(closed_trx).name if closed_trx else "") + (" + Oracle API" if api else ""),
+    pc, pw = P["COMMON"], P["WALMART"]
+    eps = pc["AMOUNT_EPSILON"]
+    rem = parse_walmart(remit_path)
+    check = check or rem.check
+    if not check:
+        raise ValueError("Check number not found in the remittance or its file name; pass --check")
+    work_date = work_date or rem.pay_date or date.today()
+    if isinstance(oi_paths, (str, Path)):
+        oi_paths = [oi_paths]
+
+    billto_region = {pw["BILLTO_ATLANTIC"]: "Atlantic", pw["BILLTO_WESTERN"]: "Western",
+                     pw["BILLTO_ONTARIO"]: "Ontario", pw["BILLTO_QUEBEC"]: "Quebec"}
+    for b in pw["BILLTO_ONTARIO_EXTRA"]:
+        billto_region[b] = "Ontario"
+    region_billto = {r: pw["BILLTO_" + r.upper()] for r in REGIONS}
+    oi_all, oi_files = load_all_open_items(oi_paths)
+    oi = oi_all.subset(billto_region)                       # W-03 only Walmart bill-tos are matched
+    registry = RefRegistry(oi_all.refs, pc["SUFFIX_STYLE"], work_date)
+    tol, incl = pw["WO_TOLERANCE"], pw["WO_INCLUSIVE"]
+
+    def within(amount):
+        return abs(amount) <= tol + 1e-9 if incl else abs(amount) < tol - 1e-9
+
+    def letter(region):
+        return REGION_LETTERS[region]
+
+    # ---- W-04 payment lines (code 0) with the same invoice number are added together ------------------
+    raw = rem.lines
+    pays, deds = OrderedDict(), []
+    code_names = {}                                   # description sent with the code, e.g. 21 -> CONCEALED SHORTAGE
+    for rec in raw.to_dict("records"):
+        if rec.get("Code Text"):
+            code_names.setdefault(rec["Code"], rec["Code Text"].title())
+        base = {"invoice": rec["Invoice"], "key": r12(rec["Invoice"]), "store": rec["Store"],
+                "date": rec["Invoice Date"], "code": rec["Code"]}
+        if rec["Code"] == pw["PAYMENT_CODE"]:
+            g = pays.setdefault(base["key"], {**base, "kind": "Payment", "paid": 0.0, "parts": [], "rows": []})
+            g["paid"] = round(g["paid"] + rec["Paid"], 2)
+            g["parts"].append(rec["Paid"])
+            g["rows"].append(rec["Row"])
+        else:
+            deds.append({**base, "kind": "Deduction", "paid": rec["Paid"], "parts": [rec["Paid"]], "rows": [rec["Row"]]})
+    lines = list(pays.values()) + deds
+    for ln in lines:
+        ln.update(doc=None, var=None, status="", rule="", ref="", upload=None, receipt=None, wo=None, region="",
+                  notes=[], audit=" + ".join(f"{a:,.2f}" for a in ln["parts"]) if len(ln["parts"]) > 1 else "")
+        if ln["kind"] == "Payment" and len(ln["parts"]) > 1:
+            ln["rule"] = "W-04 Duplicate invoice lines added together"
+
+    # ---- W-05 / W-06 match payments on R12 ------------------------------------------------------------
+    used = set()
+    for ln in pays.values():
+        cands = [d for d in oi.by_key.get(ln["key"], []) if d["id"] not in used]
+        if not cands:
+            ln["region"] = pattern_region(ln["invoice"])
+            ln.update(status="NF", rule="W-09 Invoice not open in Oracle -> NF, uploaded x -1")
+            ln["notes"].append("Provisional NF: check the invoice in Oracle. If it exists (already paid / closed) "
+                               "this is a duplicate payment: rename to DUP-<invoice>.")
+            continue
+        d = min(cands, key=lambda x: abs(x["due"] - ln["paid"]))
+        used.add(d["id"])
+        ln["doc"], ln["region"] = d, billto_region[d["bill_to"]]
+        ln["var"] = round(ln["paid"] - d["due"], 2)
+        if pattern_region(ln["invoice"]) != ln["region"]:
+            ln["notes"].append(f"Number pattern says {pattern_region(ln['invoice'])}; Oracle bill-to {d['bill_to']} "
+                               f"is {ln['region']} (bill-to used)")
+        prefix = (ln["rule"] + " | ") if ln["rule"] else ""
+        if abs(ln["var"]) < eps:
+            ln.update(status="Matched", receipt=d["due"], rule=prefix + "W-05 R12 match, paid = open")
+        elif within(ln["var"]):
+            ln.update(status="WO", receipt=d["due"], wo=ln["var"],
+                      rule=prefix + f"W-06 Difference within +/-{tol:g} -> write-off")
+        else:
+            ln.update(status="Review", receipt=ln["paid"],
+                      rule=prefix + "W-06 Paid differs from the open amount -> applied at the paid amount")
+            ln["notes"].append(f"Paid {ln['paid']:,.2f} vs open {d['due']:,.2f} (difference {ln['var']:,.2f}): "
+                               "check in Oracle for another open item, a duplicate or a short / over payment.")
+
+    # ---- W-07 / W-08 deductions: region by number pattern; trade stores one by one ------------------
+    for ln in deds:
+        ln["region"] = pattern_region(ln["invoice"])
+        docs = oi.by_key.get(ln["key"], [])
+        if docs and billto_region.get(docs[0]["bill_to"], ln["region"]) != ln["region"]:
+            ln["notes"].append(f"Invoice is on the {billto_region[docs[0]['bill_to']]} bill-to in Oracle; "
+                               f"number pattern says {ln['region']} (pattern used, as the team does)")
+        if ln["store"] in pw["TRADE_STORES"]:
+            ln.update(status="Trade", rule=f"W-10 Store {ln['store']}: big trade deduction, set up individually")
+            ln["notes"].append("Trade deduction: also set up in Blue Planner")
+        else:
+            ln.update(status="Deduction", rule="W-08 Deduction: grouped by region and code")
+
+    # ---- references and upload amounts (W-11 every amount x -1) --------------------------------------
+    groups = OrderedDict()
+    for ln in sorted(deds, key=lambda x: (REGIONS.index(x["region"]), x["code"])):
+        if ln["status"] == "Deduction":
+            groups.setdefault((ln["region"], ln["code"]), []).append(ln)
+    group_rows = []
+    for (region, code), gl in groups.items():
+        ref, _ = registry.make(pw["DEDUCTION_REF_PATTERN"].format(letter=letter(region), check=check, code=code))
+        amt = round(-sum(x["paid"] for x in gl), 2)
+        for x in gl:
+            x.update(ref=ref, upload=round(-x["paid"], 2))
+        group_rows.append({"Region": region, "Deduction Code": code, "Meaning": code_names.get(code) or CODE_MEANING.get(code, ""),
+                           "Lines": len(gl), "Paid (remittance)": round(sum(x["paid"] for x in gl), 2),
+                           "Upload Reference": ref, "Upload Amount": amt, "Bill-to": region_billto[region]})
+    # closed-invoice API: an NF payment that Oracle has as closed (paid before) is a duplicate payment -> DUP-
+    nf_lines = [ln for ln in lines if ln["status"] == "NF"]
+    api_info = closed_status(api_checker(P), [str(ln["invoice"]) for ln in nf_lines], work_date,
+                             own_billtos=list(region_billto.values()) + list(pw["BILLTO_ONTARIO_EXTRA"]),
+                             paid={str(ln["invoice"]): ln["paid"] for ln in nf_lines})
+    for ln in nf_lines:
+        info = api_info.get(str(ln["invoice"]), {})
+        if not info:
+            continue
+        ln["notes"] = [n for n in ln["notes"] if not n.startswith("Provisional NF")] + [note_for(info).strip()]
+        if info["status"] == "closed":
+            ln.update(status="DUP", rule="W-09b Closed in Oracle (closed-invoice API) -> DUP-<invoice>, uploaded x -1")
+        elif info["status"] in ("not found", "later"):
+            ln["rule"] = "W-09 Not in Oracle at the payment date (closed-invoice API) -> NF, uploaded x -1"
+
+    for ln in lines:
+        if ln["status"] == "Trade":
+            ln["ref"], _ = registry.make(pw["TRADE_REF_PATTERN"].format(
+                letter=letter(ln["region"]), check=check, code=ln["code"], invoice=significant(ln["invoice"])))
+            ln["upload"] = round(-ln["paid"], 2)
+        elif ln["status"] in ("NF", "DUP"):
+            prefix = "DUP-" if ln["status"] == "DUP" else pw["NF_PREFIX"]
+            ln["ref"], suffixed = registry.make(prefix + significant(ln["invoice"]))
+            if suffixed:
+                ln["notes"].append(f"{prefix} reference already exists in Oracle; suffix added")
+            ln["upload"] = round(-ln["paid"], 2)
+
+    up_lines, nac_amounts = [], {}
+    for region in REGIONS:
+        items = [{"ref": g["Upload Reference"], "amount": g["Upload Amount"], "category": "Deduction",
+                  "source": f"Code {g['Deduction Code']} ({g['Lines']} lines)"}
+                 for g in group_rows if g["Region"] == region]
+        items += [{"ref": ln["ref"], "amount": ln["upload"], "category": ln["status"], "source": ln["invoice"]}
+                  for ln in lines if ln["region"] == region and ln["status"] in ("Trade", "NF", "DUP")]
+        if not items:
+            continue
+        nac_ref, _ = registry.make(pw["NAC_PATTERN"].format(letter=letter(region), check=check))
+        nac_amt = round(-sum(x["amount"] for x in items), 2)               # W-12 region balances to 0
+        nac_amounts[region] = (nac_ref, nac_amt)
+        for x in items + [{"ref": nac_ref, "amount": nac_amt, "category": "NAC", "source": "Regional balancing line"}]:
+            up_lines.append({**x, "region": region, "group": nac_ref, "bill_to": region_billto[region],
+                             "trx_date": work_date})
+    upload = upload_frame(up_lines, pc, pw["TERMS_DR"], pw["TERMS_CR"])
+
+    # ---- W-13 receipt: matched invoices (12 digits) + the regional NAC lines = check total -------------
+    refs = []
+    for ln in lines:
+        if ln["doc"] is not None and ln["receipt"] is not None:
+            refs.append({"value": oracle_invoice_text(ln["doc"]["trx"]), "amount": ln["receipt"],
+                         "region": ln["region"], "bill_to": ln["doc"]["bill_to"], "category": ln["status"],
+                         "note": "Applied at the paid amount (review)" if ln["status"] == "Review" else ""})
+    for region, (nac_ref, nac_amt) in nac_amounts.items():
+        refs.append({"value": nac_ref, "amount": nac_amt, "region": region, "bill_to": region_billto[region],
+                     "category": "NAC", "note": "Created by the transaction upload"})
+    header = {"number": check, "amount": rem.total, "date": work_date, "method": pw["RECEIPT_METHOD"],
+              "account": pw["BILLTO_ONTARIO"],
+              "batch": pw["BATCH_NAME_PATTERN"].format(mmddyy=f"{work_date:%m%d%y}", yymmdd=f"{work_date:%y%m%d}")}
+    receipt = receipt_frame(header, refs)
+
+    # ---- W-14 regional totals (the team's 'Walmart Transfer' sheet) -----------------------------------
+    region_totals = []
+    for region in REGIONS:
+        rl = [ln for ln in lines if ln["region"] == region]
+        nac_ref, nac_amt = nac_amounts.get(region, ("-", 0.0))
+        region_totals.append({
+            "Region": region, "Account #": region_billto[region],
+            "Payment (cash for the region)": round(sum(ln["paid"] for ln in rl), 2),
+            "Invoices paid": round(sum(ln["paid"] for ln in rl if ln["kind"] == "Payment"), 2),
+            "Deductions": round(sum(ln["paid"] for ln in rl if ln["kind"] == "Deduction"), 2),
+            "Applied on receipt": round(sum(ln["receipt"] or 0 for ln in rl), 2),
+            "NAC reference": nac_ref, "NAC amount": nac_amt,
+            "Write-offs": round(sum(ln["wo"] or 0 for ln in rl), 2),
+            "Payment lines": sum(1 for ln in rl if ln["kind"] == "Payment"),
+            "Deduction lines": sum(1 for ln in rl if ln["kind"] == "Deduction"),
+        })
+    region_df = pd.DataFrame(region_totals)
+
+    # ---- sheets -----------------------------------------------------------------------------------------
+    def line_row(ln):
+        d = ln["doc"]
+        return {"Invoice": ln["invoice"], "Store": ln["store"], "Invoice Date": ln["date"], "Paid": ln["paid"],
+                "Deduction Code": ln["code"], "Combined Lines": ln["audit"], "R12": ln["key"],
+                "Oracle Trx": oracle_invoice_text(d["trx"]) if d else None, "Bill-to": d["bill_to"] if d else None,
+                "Ship-to": d["ship_to"] if d else None, "Oracle Date": d["date"] if d else None,
+                "Open Amount": d["due"] if d else None, "Variance": ln["var"], "Status": ln["status"],
+                "Reference": ln["ref"], "Upload Amount": ln["upload"], "Receipt Amount": ln["receipt"],
+                "WO Amount": ln["wo"], "Region": ln["region"], "Rule": ln["rule"], "Note": "; ".join(ln["notes"])}
+
+    def sort_key(ln):
+        return (REGIONS.index(ln["region"]), STATUS_ORDER.get(ln["status"], 9), ln["code"], ln["paid"], ln["key"])
+
+    ordered = sorted(lines, key=sort_key)
+    fmt = pd.DataFrame([line_row(ln) for ln in ordered])
+    region_sheets = [{"name": r, "df": pd.DataFrame([line_row(ln) for ln in ordered if ln["region"] == r]),
+                      "status_col": "Status"} for r in REGIONS]
+    wo_df = fmt[fmt["Status"] == "WO"]
+    review = fmt[fmt["Note"].ne("") | fmt["Status"].eq("Review")]
+    if rem.exceptions:
+        review = pd.concat([review, pd.DataFrame([{"Invoice": "(unreadable line)", "Status": "Review",
+                                                   "Note": f"Row {e['Row']}: {e['Text']}"} for e in rem.exceptions])])
+    groups_df = pd.DataFrame(group_rows)
+
+    # ---- controls ---------------------------------------------------------------------------------------
+    c = Controls()
+    total = rem.total
+    c.check("All remittance lines read", not rem.exceptions, f"{len(raw)} lines read"
+            + (f"; {len(rem.exceptions)} could not be read" if rem.exceptions else ""))
+    c.amount("Combined lines total = remittance total", total, sum(ln["paid"] for ln in lines), 0.01,
+             f"{len(raw)} lines -> {len(lines)} after combining duplicate invoice payments")
+    c.amount("Regional totals = remittance total", total, region_df["Payment (cash for the region)"].sum(), 0.01,
+             ", ".join(f"{r['Region']} {r['Payment (cash for the region)']:,.2f}" for r in region_totals))
+    c.check("Every line has exactly one status", all(ln["status"] for ln in lines))
+    for region, (nac_ref, _) in nac_amounts.items():
+        c.amount(f"Upload {nac_ref} sums to 0", 0.0,
+                 upload.loc[upload["NAC Group"] == nac_ref, "Transaction Line Amount"].sum(), 0.01)
+    wo_total = round(sum(ln["wo"] or 0 for ln in lines), 2)
+    c.amount("Receipt references + write-offs = remittance total", total,
+             receipt["Reference Amount"].sum() + wo_total, 0.01,
+             f"Receipt refs {receipt['Reference Amount'].sum():,.2f}; write-offs {wo_total:,.2f}")
+    doc_ids = [ln["doc"]["id"] for ln in lines if ln["doc"] is not None]
+    c.check("No open item used twice", len(doc_ids) == len(set(doc_ids)), f"{len(doc_ids)} documents applied")
+    # a short Oracle number (10 digits or fewer) that exists exactly like this in the open item report is a real
+    # invoice number (e.g. 55897 / 57453 on bill-to 9207160), not a lost leading 0 (same rule as Costco);
+    # an 11-digit number is always flagged
+    oi_numbers = {clean(r["trx"]) for r in oi.rows}
+    bad12 = [r["value"] for r in refs if r["category"] != "NAC"
+             and (not r["value"].isdigit() or len(r["value"]) != 12)
+             and not (r["value"].isdigit() and len(r["value"]) <= 10 and r["value"] in oi_numbers)]
+    c.check("Receipt invoice numbers are 12 digits", not bad12, ", ".join(bad12[:10]))
+    c.check(f"Write-offs within +/-{tol:g}", all(within(ln["wo"]) for ln in lines if ln["status"] == "WO"))
+    c.check("No duplicate upload reference", upload["Transaction Number"].is_unique)
+    mism = [ln["invoice"] for ln in pays.values() if ln["doc"] is not None
+            and pattern_region(ln["invoice"]) != ln["region"]]
+    c.check("Region by number pattern = Oracle bill-to region", not mism,
+            f"{len(mism)} matched invoices disagree" if mism else "all matched invoices agree")
+
+    # ---- summary + workbook -----------------------------------------------------------------------------
+    meta = {"oi_file": ", ".join(oi_files), "oi_rows": len(oi_all), "group_rows": len(oi),
             "rules": rules_label(rules_path), "run_at": datetime.now()}
+    summary_blocks = build_walmart_summary({
+        "rem": rem, "check": check, "lines": lines, "upload": upload, "receipt": receipt, "controls": c,
+        "review": review, "meta": meta, "header": header, "region_df": region_df, "groups_df": groups_df,
+        "nac_amounts": nac_amounts, "work_date": work_date, "wo_total": wo_total, "tol": tol,
+    })
+    sheets = [{"name": "Summary", "blocks": summary_blocks},
+              {"name": "Raw_Remittance", "df": raw},
+              {"name": "Formatted", "df": fmt, "status_col": "Status"},
+              {"name": "Upload", "df": upload, "status_col": "Category"},
+              {"name": "Receipt", "df": receipt},
+              {"name": "WriteOffs", "df": wo_df},
+              {"name": "Deductions", "df": groups_df}] + region_sheets + [
+              {"name": "Region_Totals", "df": region_df},
+              {"name": "Review", "df": review, "status_col": "Status"},
+              {"name": "Control_Checks", "widths": CONTROL_SHEET_WIDTHS,
+               "blocks": c.sheet_blocks(f"Control Checks: Walmart check {check}",
+                                        f"Remittance {rem.path.name}  |  work date {work_date:%Y-%m-%d}")}]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    results = []
-    for summary in rem.summaries:
-        lines = rem.lines[rem.lines["Control"] == summary["control"]].reset_index(drop=True)
-        sheets, stats = process_control(rem, summary, lines, oi_all, oi_group, P, region, receipt_date,
-                                        closed_keys, meta, api)
-        # short output name (Excel path limit): 'ON 01-02 $790943.72 48s.xlsx'; control added only when one CSV
-        # holds more than one payment. Batch_Run_Log shows the full input name next to each output.
-        stem = output_stem(rem.path)
-        if len(rem.summaries) > 1:
-            stem += f" {summary['control']}"
-        path, seconds = timing.save_with_time(
-            lambda p: write_workbook(p, sheets), out_dir, stem, started, P["COMMON"]["FILENAME_EXTRA_SECONDS"])
-        stats["path"], stats["seconds"] = path, seconds
-        results.append(stats)
-    return results
+    # output is named after its input file: 'NAC1354764_020226 <n>s.xlsx' (kept short: Excel path limit 218)
+    stem = timing.output_stem(remit_path, "Walmart")
+    path, seconds = timing.save_with_time(lambda p: write_workbook(p, sheets), out_dir, stem, started,
+                                          pc["FILENAME_EXTRA_SECONDS"])
+    return {"path": path, "seconds": seconds, "check": check, "total": total, "controls": c, "lines": lines, "upload": upload,
+            "receipt": receipt, "nac": nac_amounts, "groups": groups_df, "regions": region_df,
+            "status_counts": pd.Series([ln["status"] for ln in lines]).value_counts().to_dict()}
