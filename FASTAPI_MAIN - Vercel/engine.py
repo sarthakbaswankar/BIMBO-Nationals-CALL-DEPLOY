@@ -165,7 +165,12 @@ def run_walmart(remit_path, oi_paths, out_dir, rules_path=None, check=None, work
         if not info:
             continue
         ln["notes"] = [n for n in ln["notes"] if not n.startswith("Provisional NF")] + [note_for(info).strip()]
-        if info["status"] == "closed":
+        if info["status"] == "closed" and info.get("kind") == "credit memo" and info.get("amount_differs"):
+            # query sheet 24-Nov (9190981899): only a closed credit memo with the same number and another amount is
+            # not a payment of this invoice -> stays NF
+            ln["rule"] = ("W-09b Only a closed credit memo with the same number and another amount in Oracle -> NF, "
+                          "uploaded x -1")
+        elif info["status"] == "closed":
             ln.update(status="DUP", rule="W-09b Closed in Oracle (closed-invoice API) -> DUP-<invoice>, uploaded x -1")
         elif info["status"] in ("not found", "later"):
             ln["rule"] = "W-09 Not in Oracle at the payment date (closed-invoice API) -> NF, uploaded x -1"
@@ -299,7 +304,8 @@ def run_walmart(remit_path, oi_paths, out_dir, rules_path=None, check=None, work
         "review": review, "meta": meta, "header": header, "region_df": region_df, "groups_df": groups_df,
         "nac_amounts": nac_amounts, "work_date": work_date, "wo_total": wo_total, "tol": tol,
     })
-    sheets = [{"name": "Summary", "blocks": summary_blocks},
+    sheets = [{"name": "Summary", "blocks": summary_blocks,           # live: formula based (common/live_summary.py)
+               "live": {"wo_tolerance": tol, "wo_matches_variance": False}},
               {"name": "Raw_Remittance", "df": raw},
               {"name": "Formatted", "df": fmt, "status_col": "Status"},
               {"name": "Upload", "df": upload, "status_col": "Category"},

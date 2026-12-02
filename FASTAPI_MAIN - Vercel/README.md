@@ -1,7 +1,7 @@
 # Cash Application API: Vercel deployment copy
 
 This folder is the **deployment copy** of FASTAPI_MAIN for Vercel. It holds only what the API needs to run. The
-code is the same as FASTAPI_MAIN as of 18-Nov-2026: Metro, Costco, Walmart and Loblaws.
+code is the same as FASTAPI_MAIN as of 01-Dec-2026: Metro, Costco, Walmart, Loblaws and Sobeys.
 
 Tests, sample files, payloads, local outputs and the Oracle `.env` stay in **FASTAPI_MAIN**. Change and test the
 code there (or in TEST_ENV) first, then copy `api\` and `automation\` here.
@@ -126,7 +126,7 @@ To switch the check off without removing the login, add `CLOSED_INVOICE_API` = `
 ## API (same as FASTAPI_MAIN)
 
 - `POST /process_national_customers/upload` (form-data):
-  - `customer`: metro | costco | walmart | loblaws
+  - `customer`: metro | costco | walmart | loblaws | sobeys
   - `raw_remittance`: file
   - `open_item_report`: file
   - optional: `remittance_name`, and `output` = excel (default) | json | base64
